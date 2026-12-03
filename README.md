@@ -90,8 +90,9 @@ and server logs, **not** the HTML web page, protocol or JSON. The same 2FA menu 
   this program only gives it anisette data and installs what AltStore sends. The unattended renewal
   (`renew`, cron, and the web page's renew action) and signing an IPA from the web page do need the
   Apple ID and its password on the server.
-- The two do not clash: `renew` looks at the newest profile on the phone. If AltStore renewed
-  recently, `renew` does nothing and does not even sign in to Apple.
+- `renew` schedules work from the expiry of the newest compatible profile on the phone. The
+  dashboard shows the latest profile's expiry separately and reports missing matches. Where iOS
+  omits extension signing metadata, it shows a match against that extension's previous profiles.
 - **Optional missing App ID recovery (default OFF):** In the web page's Automatic renewal
   settings, enable **Auto-register missing App IDs on Apple** to let renewals recreate
   App IDs for existing iPhone profiles of the configured Apple team. This
@@ -101,14 +102,17 @@ and server logs, **not** the HTML web page, protocol or JSON. The same 2FA menu 
   App ID slots before attempting registration, and continues renewing known IDs
   if quota is exhausted. If Apple omits the quota, registration is attempted
   and errors are reported without assuming availability.
-  Newly registered IDs may lack the old app's entitlements and capabilities;
-  test apps with extensions carefully. Dry runs never register App IDs.
+  Renewal checks the full application identifier, team, device, required entitlement values,
+  and the existing development certificate allowlist. If a profile lacks the required App Groups
+  or Increased Memory Limit, renewal tries to restore them on the App ID and checks the reissued
+  profile. If Apple cannot restore the capability, the group is unavailable, or the signing
+  evidence is insufficient, the renewal reports a failure. Dry runs never register App IDs.
 - Old profiles stay on the phone after a renewal (iOS does not remove them), so you will see
   several profiles per app. That is expected. In AltServer mode it never removes profiles, even
   when AltStore asks (`activeProfiles`).
 - Not supported: enabling JIT (`EnableUnsignedCodeExecution`); it answers with an error.
-- After an unattended `renew`, AltStore may keep showing the old expiry date: it only updates its
-  own record when it does the refresh itself. The apps are fine.
+- After an unattended `renew`, AltStore may keep showing the old expiry date because it updates its
+  own record when it performs the refresh. The dashboard checks the profiles directly on the phone.
 
 ## What you need
 

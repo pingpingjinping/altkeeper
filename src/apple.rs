@@ -4,12 +4,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use isideload::{
     anisette::{AnisetteProvider, remote_v3::{RemoteV3AnisetteProvider, DEFAULT_ANISETTE_V3_URL}},
     auth::apple_account::{AppleAccount, TwoFactorCallbackParams, TwoFactorCallbackResponse},
     dev::{
+        app_groups::AppGroupsApi,
         app_ids::{AppId, AppIdsApi, Profile},
         devices::DevicesApi,
         developer_session::DeveloperSession,
@@ -644,7 +645,7 @@ pub async fn register_renewal_app_id(
         .map_err(|e| e.to_string())
 }
 
-pub async fn download_profile(
+async fn download_profile(
     sess: &mut DeveloperSession,
     team: &DeveloperTeam,
     app: &AppId,
@@ -652,6 +653,78 @@ pub async fn download_profile(
     sess.download_team_provisioning_profile(team, app, DeveloperDeviceType::Ios)
         .await
         .map_err(|e| e.to_string())
+}
+
+async fn download_renewal_profile(
+    sess: &mut DeveloperSession,
+    team: &DeveloperTeam,
+    app: &AppId,
+) -> Result<(Vec<u8>, crate::profile::PhoneProfile), String> {
+    let issued = download_profile(sess, team, app).await?;
+    let bytes: Vec<u8> = issued.encoded_profile.into();
+    let profile = crate::profile::parse_cms(&bytes)
+        .ok_or("Downloaded provisioning profile has no readable CMS payload.")?;
+    if issued.app_id_id != app.app_id_id || !profile.uuid.eq_ignore_ascii_case(&issued.uuid)
+        || profile.uuid.is_empty()
+    {
+        return Err("Apple returned provisioning profile metadata for a different App ID or UUID.".into());
+    }
+    Ok((bytes, profile))
+}
+
+pub async fn prepare_renewal_profile(
+    sess: &mut DeveloperSession,
+    team: &DeveloperTeam,
+    app: &AppId,
+    requirements: &crate::profile_compat::SigningRequirements<'_>,
+    say: &mut dyn FnMut(&str),
+) -> Result<(Vec<u8>, crate::profile::PhoneProfile, SystemTime), String> {
+    let (bytes, first) = download_renewal_profile(sess, team, app).await?;
+    let plan = requirements.repair_plan(&first, SystemTime::now())?;
+    if !plan.needed() {
+        let expiry = requirements.check_new(&first, SystemTime::now())?;
+        return Ok((bytes, first, expiry));
+    }
+
+    say(&format!("      Apple issued an incompatible profile ({}); restoring required capabilities.",
+        requirements.missing(&first).join(", ")));
+    let groups = if plan.groups.is_empty() {
+        Vec::new()
+    } else {
+        sess.list_app_groups(team, DeveloperDeviceType::Ios).await.map_err(|e| e.to_string())?
+    };
+    let assignments = plan.groups.iter().map(|id| {
+        groups.iter().find(|group| group.identifier == *id && !group.application_group.is_empty())
+            .ok_or_else(|| format!("Required App Group {id} is unavailable on this Apple team."))
+    }).collect::<Result<Vec<_>, _>>()?;
+
+    let mut app = app.clone();
+    const APP_GROUP_FEATURE: &str = "APG3427HIY";
+    let enabled = app.features.get(APP_GROUP_FEATURE).is_some_and(|value| {
+        value.as_boolean() == Some(true) || value.as_string() == Some("true")
+    });
+    if !assignments.is_empty() && !enabled {
+        // Preserve the portal's existing legacy features when enabling App Groups.
+        let mut features = app.features.clone();
+        features.insert(APP_GROUP_FEATURE.into(), plist::Value::Boolean(true));
+        let updated = sess.update_app_id(team, &app, features, DeveloperDeviceType::Ios)
+            .await.map_err(|e| e.to_string())?;
+        if updated.identifier != app.identifier || updated.app_id_id != app.app_id_id {
+            return Err("Apple returned a different App ID after the capability update.".into());
+        }
+        app = updated;
+    }
+    if plan.memory {
+        sess.add_increased_memory_limit(team, &app).await.map_err(|e| e.to_string())?;
+    }
+    if !assignments.is_empty() {
+        sess.assign_app_groups(team, &assignments, &app, DeveloperDeviceType::Ios)
+            .await.map_err(|e| e.to_string())?;
+    }
+    let (bytes, updated) = download_renewal_profile(sess, team, &app).await?;
+    let expiry = requirements.check_new(&updated, SystemTime::now())?;
+    plan.verify_preserved(&first, &updated)?;
+    Ok((bytes, updated, expiry))
 }
 
 pub struct SignedApp {

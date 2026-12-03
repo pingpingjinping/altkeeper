@@ -5,31 +5,52 @@ use std::io::{self, Cursor};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use apple_codesign_quick::ProvisioningProfile;
+use plist::{Dictionary, Value};
+use x509_parser::prelude::{FromDer, X509Certificate};
+
 pub struct PhoneProfile {
-    /// Per ora non usato: servirà a togliere dal telefono i profili sostituiti.
-    #[allow(dead_code)]
     pub uuid: String,
     pub name: String,
     pub team_id: Option<String>,
     /// Bundle ID senza il prefisso del team (es. `com.spotify.client.ABCDE12345`).
     pub bundle_id: Option<String>,
     pub expires: Option<plist::Date>,
+    pub signing: ProfileSigning,
+}
+
+#[derive(Default)]
+pub struct ProfileSigning {
+    pub entitlements: Dictionary,
+    pub certificates: Vec<SigningCertificate>,
+    pub devices: Vec<String>,
+    pub all_devices: bool,
+}
+
+pub struct SigningCertificate {
+    pub der: Vec<u8>,
+    pub common_name: Option<String>,
+    pub not_before: SystemTime,
+    pub not_after: SystemTime,
 }
 
 impl PhoneProfile {
     /// Giorni mancanti alla scadenza (negativi se già scaduto).
     pub fn days_left(&self) -> Option<i64> {
-        let exp = SystemTime::from(self.expires?);
-        Some(match exp.duration_since(SystemTime::now()) {
-            Ok(d) => (d.as_secs() / 86_400) as i64,
-            Err(e) => -((e.duration().as_secs() / 86_400) as i64) - 1,
-        })
+        Some(days_until(self.expires?.into(), SystemTime::now()))
     }
 
     pub fn expires_text(&self) -> String {
         self.expires
             .map(|d| d.to_xml_format())
             .unwrap_or_else(|| "?".into())
+    }
+}
+
+pub fn days_until(expires: SystemTime, now: SystemTime) -> i64 {
+    match expires.duration_since(now) {
+        Ok(d) => (d.as_secs() / 86_400) as i64,
+        Err(e) => -((e.duration().as_secs() / 86_400) as i64) - 1,
     }
 }
 
@@ -86,8 +107,7 @@ pub fn members_of_group<'a>(root: &str, bundles: &'a [&'a str], team: &str) -> V
         .collect()
 }
 
-/// Per ogni bundle vale il profilo che scade più tardi: dopo un rinnovo quelli vecchi restano
-/// sul telefono. I profili senza bundle ID restano ciascuno per conto suo.
+/// Pick the latest expiry for display only. Signing compatibility is evaluated separately.
 pub fn latest_by_bundle<'a>(
     profiles: impl IntoIterator<Item = &'a PhoneProfile>,
 ) -> Vec<&'a PhoneProfile> {
@@ -109,30 +129,42 @@ pub fn latest_by_bundle<'a>(
     latest
 }
 
-/// Il profilo è un CMS firmato: dentro c'è il plist XML in chiaro.
+/// Read the CMS payload of an Apple provisioning profile. iOS verifies the signature on install.
+pub fn parse_cms(raw: &[u8]) -> Option<PhoneProfile> {
+    from_plist(ProvisioningProfile::parse(raw).ok()?.plist())
+}
+
+/// Also read legacy profiles with an XML payload our CMS parser cannot decode.
+/// Downloaded profiles must use the structured CMS parser before installation.
 pub fn parse(raw: &[u8]) -> Option<PhoneProfile> {
+    if let Some(profile) = parse_cms(raw) {
+        return Some(profile);
+    }
     let start = raw.windows(5).position(|w| w == b"<?xml")?;
     let end = raw.windows(8).rposition(|w| w == b"</plist>")? + 8;
-    let value = plist::Value::from_reader(Cursor::new(&raw[start..end])).ok()?;
-    let d = value.as_dictionary()?;
+    let value = Value::from_reader(Cursor::new(raw.get(start..end)?)).ok()?;
+    from_plist(value.as_dictionary()?)
+}
 
+fn from_plist(d: &Dictionary) -> Option<PhoneProfile> {
     let text = |k: &str| d.get(k).and_then(|v| v.as_string()).map(str::to_string);
-    let team_id = d
-        .get("TeamIdentifier")
-        .and_then(|v| v.as_array())
-        .and_then(|a| a.first())
-        .and_then(|v| v.as_string())
-        .map(str::to_string);
-    let app_identifier = d
+    let array = |key| d.get(key).and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+    let team_id = array("TeamIdentifier").first().and_then(Value::as_string).map(str::to_owned);
+    let entitlements = d
         .get("Entitlements")
-        .and_then(|v| v.as_dictionary())
-        .and_then(|e| e.get("application-identifier"))
-        .and_then(|v| v.as_string())
-        .map(str::to_string);
-    let bundle_id = match (&team_id, &app_identifier) {
-        (Some(t), Some(a)) => a.strip_prefix(&format!("{t}.")).map(str::to_string),
-        _ => None,
-    };
+        .and_then(Value::as_dictionary)
+        .cloned()
+        .unwrap_or_default();
+    let bundle_id = entitlements.get("application-identifier")
+        .and_then(Value::as_string)
+        .and_then(|id| id.split_once('.'))
+        .filter(|(prefix, _)| {
+            // Older accounts can have a separate App ID prefix. Compare the full
+            // application-identifier during renewal, including that prefix.
+            team_id.as_deref() == Some(*prefix)
+                || array("ApplicationIdentifierPrefix").iter().any(|v| v.as_string() == Some(*prefix))
+        })
+        .map(|(_, id)| id.to_owned());
 
     Some(PhoneProfile {
         uuid: text("UUID")?,
@@ -140,7 +172,52 @@ pub fn parse(raw: &[u8]) -> Option<PhoneProfile> {
         team_id,
         bundle_id,
         expires: d.get("ExpirationDate").and_then(|v| v.as_date()),
+        signing: ProfileSigning {
+            entitlements,
+            certificates: array("DeveloperCertificates").iter()
+                .filter_map(|value| signing_certificate(value.as_data()?))
+                .collect(),
+            devices: array("ProvisionedDevices").iter()
+                .filter_map(Value::as_string).map(str::to_owned).collect(),
+            all_devices: d.get("ProvisionsAllDevices").and_then(Value::as_boolean) == Some(true),
+        },
     })
+}
+
+fn signing_certificate(der: &[u8]) -> Option<SigningCertificate> {
+    let (rest, certificate) = X509Certificate::from_der(der).ok()?;
+    if !rest.is_empty() {
+        return None;
+    }
+    let validity = certificate.validity();
+    let time = |seconds: i64| UNIX_EPOCH.checked_add(Duration::from_secs(seconds.try_into().ok()?));
+    let common_name = certificate.subject().iter_common_name().next()
+        .and_then(|name| name.as_str().ok()).map(str::to_owned);
+    Some(SigningCertificate {
+        der: der.to_vec(),
+        common_name,
+        not_before: time(validity.not_before.timestamp())?,
+        not_after: time(validity.not_after.timestamp())?,
+    })
+}
+
+/// Backups can establish the previous signing identity even if iOS removed
+/// the old profile. They never count as profiles currently installed on the phone.
+pub fn saved_backups(dir: &Path, team: &str) -> Vec<PhoneProfile> {
+    let Ok(entries) = fs::read_dir(dir) else { return Vec::new(); };
+    entries.flatten().filter_map(|entry| {
+        if !entry.file_type().ok()?.is_file() { return None; }
+        let path = entry.path();
+        if path.extension()?.to_str()? != "mobileprovision" { return None; }
+        let profile = parse(&fs::read(&path).ok()?)?;
+        if profile.team_id.as_deref() == Some(team)
+            && path.file_stem()?.to_str()?.eq_ignore_ascii_case(&profile.uuid)
+        {
+            Some(profile)
+        } else {
+            None
+        }
+    }).collect()
 }
 
 const BACKUP_KEEP_AFTER_EXPIRY: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -221,6 +298,7 @@ mod tests {
             expires: Some(plist::Date::from(
                 SystemTime::now() + Duration::from_secs(days * 86_400),
             )),
+            signing: ProfileSigning::default(),
         }
     }
 

@@ -65,6 +65,28 @@ assert(html.includes('rel="icon"'));
 assert(html.includes('"/api/discord/test"'));
 console.log("Localized dashboard JavaScript syntax, actions, labels and layout OK");
 
+{
+  const context = vm.createContext({ locale: "en", t: x => x, days: n => String(n) });
+  for (const name of ["profileDate", "profileExpiryText"]) {
+    const fn = embedded[1].match(new RegExp("function " + name + "\\([^)]*\\) \\{[\\s\\S]*?\\r?\\n\\}"));
+    assert(fn, "missing profile expiry formatter: " + name);
+    vm.runInContext(fn[0], context);
+  }
+  const expiry = vm.runInContext(`profileExpiryText({
+    status: "compatible", days: 4,
+    effective: "2026-12-06T21:30:12Z", latest: "2026-12-09T21:30:31Z",
+  })`, context);
+  assert.match(expiry.effective, /Effective profile expiry.*Dec 7, 2026.*6:30:12/);
+  assert.match(expiry.latest, /Latest profile expiry.*Dec 10, 2026.*6:30:31/);
+  assert.equal(vm.runInContext(
+    'profileExpiryText({status:"no_match",latest:"2026-12-09T21:30:29Z"}).effective', context),
+  "No compatible profile");
+  assert.equal(vm.runInContext('profileExpiryText({status:"unknown"}).effective', context),
+    "Effective expiry unavailable");
+  assert(html.includes('"Effective profile expiry": "실제 호환 프로파일 만료일"'));
+  console.log("Effective and latest expiry display, missing matches and KST dates OK");
+}
+
 // Waiting must be distinct from failure, remain understandable in both UI
 // languages, and expose an authenticated cancellation action.
 {

@@ -95,6 +95,31 @@ pub trait AppGroupsApi {
         Ok(())
     }
 
+    async fn assign_app_groups(
+        &mut self,
+        team: &DeveloperTeam,
+        groups: &[&AppGroup],
+        app_id: &AppId,
+        device_type: impl Into<Option<DeveloperDeviceType>> + Send,
+    ) -> Result<(), Report> {
+        // The legacy multi-group endpoint takes internal group IDs as a plist array.
+        let mut body = plist!(dict {
+            "teamId": &team.team_id,
+            "appIdId": &app_id.app_id_id,
+        });
+        body.insert(
+            "applicationGroups".into(),
+            plist::Value::Array(groups.iter().map(|group| {
+                plist::Value::String(group.application_group.clone())
+            }).collect()),
+        );
+        self.developer_session()
+            .send_dev_request_no_response(&dev_url("assignApplicationGroupToAppId", device_type), body)
+            .await
+            .context("Failed to assign developer app groups")?;
+        Ok(())
+    }
+
     async fn ensure_app_group(
         &mut self,
         team: &DeveloperTeam,

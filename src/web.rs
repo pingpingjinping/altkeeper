@@ -91,7 +91,7 @@ struct AppView {
     bundle: String,
     label: String,
     days: i64,
-    expires: String,
+    expiry: ExpiryView,
     level: &'static str,
     members: Vec<MemberView>,
 }
@@ -101,7 +101,16 @@ struct MemberView {
     bundle: String,
     label: String,
     days: i64,
-    expires: String,
+    expiry: ExpiryView,
+}
+
+#[derive(Clone, PartialEq, Debug, serde::Serialize)]
+struct ExpiryView {
+    status: &'static str,
+    latest: Option<String>,
+    effective: Option<String>,
+    days: Option<i64>,
+    latest_issue: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -727,9 +736,10 @@ async fn state(State(app): State<Arc<App>>) -> Json<Value> {
         },
         "apps": g.snapshot.apps.iter().map(|a| json!({
             "bundle": a.bundle, "label": a.label, "days": a.days,
-            "expires": a.expires, "level": a.level,
+            "expires": a.expiry.effective, "expiry": a.expiry, "level": a.level,
             "members": a.members.iter().map(|m| json!({
-                "bundle":m.bundle,"label":m.label,"days":m.days,"expires":m.expires
+                "bundle":m.bundle,"label":m.label,"days":m.days,
+                "expires":m.expiry.effective,"expiry":m.expiry,
             })).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
         "profiles": g.snapshot.profiles.iter().map(|p| json!({
@@ -986,22 +996,11 @@ async fn update_auto_renew(
 
 
 fn backup_views(team: &str) -> Vec<Value> {
-    let Ok(entries) = std::fs::read_dir(crate::SAVED_DIR) else { return Vec::new(); };
-    let mut result = Vec::new();
-    for entry in entries.flatten() {
-        if !entry.file_type().is_ok_and(|ft| ft.is_file()) { continue; }
-        let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) != Some("mobileprovision") { continue; }
-        let Ok(bytes) = std::fs::read(&path) else { continue; };
-        let Some(p) = profile::parse(&bytes) else { continue; };
-        if p.team_id.as_deref() != Some(team)
-            || path.file_stem().and_then(|s| s.to_str())
-                .is_none_or(|stem| !stem.eq_ignore_ascii_case(&p.uuid)) { continue; }
-        result.push(json!({
+    let mut result: Vec<_> = profile::saved_backups(Path::new(crate::SAVED_DIR), team)
+        .into_iter().map(|p| json!({
             "uuid": p.uuid, "bundle": p.bundle_id, "expires":p.expires_text(),
             "days": p.days_left()
-        }));
-    }
+        })).collect();
     result.sort_by(|a,b| a["bundle"].as_str().cmp(&b["bundle"].as_str()));
     result
 }
@@ -1585,7 +1584,20 @@ async fn run_check(app: Arc<App>) {
     let result = tokio::time::timeout(CHECK_TIMEOUT, async {
         let (addr, mut link) = phone::connect_auto(app.phone, PAIRING_FILE, |_: &str| {}).await?;
         let profiles = crate::phone_profiles(&mut link).await?;
-        Ok::<_, String>((addr, profiles))
+        let apps = if let Some(team) = team.as_deref() {
+            let installed = phone::with_timeout("Installed app lookup", Duration::from_secs(12),
+                link.installed_apps()).await.ok();
+            let udid = link.provisioning_udid().await.ok();
+            let backups = profile::saved_backups(Path::new(crate::SAVED_DIR), team);
+            let now = SystemTime::now();
+            let assessments = crate::profile_compat::assess_profiles(
+                &profiles, &backups, installed.as_ref(), team, udid.as_deref(), now,
+            );
+            app_views(&assessments, team, now)
+        } else {
+            Vec::new()
+        };
+        Ok::<_, String>((addr, profiles, apps))
     })
     .await;
 
@@ -1593,13 +1605,13 @@ async fn run_check(app: Arc<App>) {
     g.snapshot.checking = false;
     g.snapshot.checked_at = Some(now());
     match result {
-        Ok(Ok((addr, profiles))) => {
+        Ok(Ok((addr, profiles, apps))) => {
             g.snapshot.reachable = Some(true);
             g.snapshot.address = Some(addr.to_string());
             g.snapshot.error = None;
             g.snapshot.detail = None;
             g.snapshot.profiles_total = profiles.len();
-            g.snapshot.apps = team.as_deref().map(|t| app_views(&profiles, t)).unwrap_or_default();
+            g.snapshot.apps = apps;
             g.snapshot.profiles = team.as_deref().map(|t| profile_views(&profiles, t)).unwrap_or_default();
         }
         Ok(Err(e)) => {
@@ -1695,7 +1707,8 @@ fn app_renew_updates(
     let renewed: std::collections::HashSet<&str> = lines.iter()
         .filter_map(|line| line.strip_prefix("RENEWED ")).collect();
     let missing: std::collections::HashSet<&str> = lines.iter()
-        .filter_map(|line| line.strip_prefix("MISSING_APP_ID ")).collect();
+        .filter_map(|line| line.strip_prefix("MISSING_APP_ID ")
+            .or_else(|| line.strip_prefix("PROFILE_REJECTED "))).collect();
     let attempted: std::collections::HashSet<&str> = lines.iter()
         .filter_map(|line| line.trim().split_once(": expires in "))
         .filter(|(_, tail)| tail.contains("downloading a new profile"))
@@ -1927,33 +1940,43 @@ fn level_for(days: i64) -> &'static str {
     }
 }
 
-/// Display one host app with all its latest extension profiles nested below.
-fn app_views(profiles: &[profile::PhoneProfile], team: &str) -> Vec<AppView> {
-    let mine = profiles.iter().filter(|p| p.team_id.as_deref() == Some(team));
-    let latest = profile::latest_by_bundle(mine);
-    let bundles: Vec<&str> = latest.iter().filter_map(|p| p.bundle_id.as_deref()).collect();
+fn app_views(
+    assessments: &[crate::profile_compat::ProfileStatus<'_>],
+    team: &str,
+    now: SystemTime,
+) -> Vec<AppView> {
+    let bundles: Vec<_> = assessments.iter().map(|p| p.bundle).collect();
     let mut groups: std::collections::BTreeMap<String, Vec<MemberView>> =
         std::collections::BTreeMap::new();
-    for p in &latest {
-        let Some(bundle) = p.bundle_id.as_deref() else { continue; };
+    for p in assessments {
+        let bundle = p.bundle;
         let root = profile::group_root(bundle, &bundles, team).to_owned();
+        let days = p.compatible_until.map(|expiry| profile::days_until(expiry, now));
+        let expiry = ExpiryView {
+            status: p.status,
+            latest: p.latest.and_then(|profile| profile.expires).map(|date| date.to_xml_format()),
+            effective: p.compatible_until.map(|date| plist::Date::from(date).to_xml_format()),
+            days,
+            latest_issue: p.latest_issue.clone(),
+        };
         groups.entry(root).or_default().push(MemberView {
             bundle: bundle.to_owned(),
             label: label_of(bundle, team),
-            days: p.days_left().unwrap_or(-1),
-            expires: p.expires_text(),
+            days: days.unwrap_or(-1),
+            expiry,
         });
     }
     let mut views = Vec::new();
     for (bundle, mut members) in groups {
         members.sort_by(|a,b| a.bundle.cmp(&b.bundle));
-        let earliest = members.iter().min_by_key(|m| m.days).unwrap();
+        let days = members.iter().map(|m| m.days).min().unwrap();
+        let host = members.iter().find(|member| member.bundle == bundle).unwrap_or(&members[0]);
         views.push(AppView {
             label: label_of(&bundle, team),
             bundle,
-            days: earliest.days,
-            expires: earliest.expires.clone(),
-            level: level_for(earliest.days),
+            days,
+            expiry: host.expiry.clone(),
+            level: level_for(days),
             members,
         });
     }
@@ -2375,7 +2398,7 @@ mod tests {
             "RENEWED com.example.a".into(),
             "MISSING_APP_ID com.example.b".into(),
             "RENEWED com.example.c".into(),
-            "MISSING_APP_ID com.example.c.TEAM.extension".into(),
+            "PROFILE_REJECTED com.example.c.TEAM.extension".into(),
         ];
         let updates = app_renew_updates(groups, &lines, None, 123);
         assert_eq!(updates["com.example.a"]["status"], "success");
@@ -2384,7 +2407,11 @@ mod tests {
         assert_eq!(updates["com.example.c"]["status"], "partial");
         assert_eq!(updates["com.example.c"]["total"], 2);
         assert!(!updates.contains_key("com.example.d"));
-        let error = crate::renewal_completion(&["com.example.b"], 2).unwrap_err();
+        let error = crate::renewal_completion(&["com.example.b"], &[], 2).unwrap_err();
+        assert!(retryable_renew_error(&error));
+        let rejected = [("com.example.c.TEAM.extension", "Missing App Groups".into())];
+        let error = crate::renewal_completion(&[], &rejected, 2).unwrap_err();
+        assert!(error.contains("Missing App Groups"));
         assert!(retryable_renew_error(&error));
     }
 
@@ -2559,15 +2586,38 @@ mod tests {
     }
 
     fn profile(uuid: &str, team: &str, bundle: &str, days: u64) -> profile::PhoneProfile {
+        let now = SystemTime::now();
+        let mut entitlements = plist::Dictionary::new();
+        entitlements.insert("application-identifier".into(), format!("{team}.{bundle}").into());
         profile::PhoneProfile {
             uuid: uuid.into(),
             name: "n".into(),
             team_id: Some(team.into()),
             bundle_id: Some(bundle.into()),
             expires: Some(plist::Date::from(
-                SystemTime::now() + Duration::from_secs(days * 86_400 + 3_600),
+                now + Duration::from_secs(days * 86_400 + 3_600),
             )),
+            signing: profile::ProfileSigning {
+                entitlements,
+                certificates: vec![profile::SigningCertificate {
+                    der: vec![1],
+                    common_name: None,
+                    not_before: now - Duration::from_secs(3_600),
+                    not_after: now + Duration::from_secs(365 * 86_400),
+                }],
+                devices: vec!["test-iphone".into()],
+                all_devices: false,
+            },
         }
+    }
+
+    fn app_views(profiles: &[profile::PhoneProfile], team: &str) -> Vec<AppView> {
+        let now = SystemTime::now();
+        let apps = crate::profile_compat::InstalledApps::new();
+        let assessments = crate::profile_compat::assess_profiles(
+            profiles, &[], Some(&apps), team, Some("test-iphone"), now,
+        );
+        super::app_views(&assessments, team, now)
     }
 
     #[test]
