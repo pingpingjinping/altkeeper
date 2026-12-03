@@ -1,0 +1,75 @@
+name: PR 38 ARM64 test image
+
+on:
+  push:
+    branches: [ci/pr38-arm64-test-image]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: c349e3f574856c5fc57f75ad5721be6bec8898cf
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/arm64
+          push: false
+          load: true
+          tags: altkeeper:pr38-c349e3f
+          labels: org.opencontainers.image.revision=c349e3f574856c5fc57f75ad5721be6bec8898cf
+          cache-from: |
+            type=gha,scope=altkeeper-pr-linux/arm64
+            type=gha,scope=altkeeper-arm64
+      - name: Verify and encrypt the test image
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' altkeeper:pr38-c349e3f)" = linux/arm64
+          docker run --rm -e ALTKEEPER_LANG=en altkeeper:pr38-c349e3f --help | grep '^usage: altkeeper'
+          cat > "$RUNNER_TEMP/pr38-recipient.crt" <<'PEM'
+          -----BEGIN CERTIFICATE-----
+          MIIENzCCAp+gAwIBAgIUUd1GsHJAH+Vt7uGTveGutcJfPFQwDQYJKoZIhvcNAQEL
+          BQAwKzEpMCcGA1UEAwwgQWx0S2VlcGVyIFBSMzggb25lLXRpbWUgZGVsaXZlcnkw
+          HhcNMjYxMjAzMDI1MTUwWhcNMjYxMjA2MDI1MTUwWjArMSkwJwYDVQQDDCBBbHRL
+          ZWVwZXIgUFIzOCBvbmUtdGltZSBkZWxpdmVyeTCCAaIwDQYJKoZIhvcNAQEBBQAD
+          ggGPADCCAYoCggGBAJ4EMJznYo5foZMSDynKnBuYVzJIhIuL2kCCgul5knplLhiY
+          5bGSUTIj9YBMrvkf2u2huqTUCzpiQIe8kucByfciYRnqJH3bsJ0amiNZDE0Izgu3
+          3I0K4hX8Vb5PxQsqQwlDCxueppdJesEN3UY4cvnHt56R4eY/TU61Vu5XDtZogwEq
+          kUKNzwjhPA4EzIxSJGuiX2NyOI8uJjGBNPeyjuxy34X/4vMwvbmXU3SKokchZXk2
+          us69Is7Y+Ox+kzUArXe2PUVkjvuGjoOTsJN+5Kq0LLfy+gjW9jMS0cH4STiq+NSZ
+          I1wlwlhGjFXJJqZRBrUxtp8HFj4As2ZOxHaVidxm0MBfRXRMZtgJ1NiUsZzeAte1
+          pxi9g/OLkVBkGrC5Q3EcHqRTezrHtBwBB+FgOilSN1Ijgv5a8mRYS3ANlx5ZaLhx
+          TFR1l2iFf1piOtpYqCGPRmjBoTvP73D0ivIQv0u0gx8PPwThqCGFc4IAaYLuPctl
+          J0DpIE/vMzHF1Lt/wwIDAQABo1MwUTAdBgNVHQ4EFgQUo6H/S+xKcVw1D6C3TXU1
+          hdTST3YwHwYDVR0jBBgwFoAUo6H/S+xKcVw1D6C3TXU1hdTST3YwDwYDVR0TAQH/
+          BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOCAYEAGP5/iqPSIxCKhxTp2pIqC18Fvkww
+          lyOh6ihoAPOq7bLrAwwHew9bqQBvhZWqwoBKNqqZMA3QDTIklQfTHCdmPpSPr/83
+          +h8xLlC64KQyGv/Ul/QWab2o4qJ6OHxruzIu3ch/rD7D7tYkcdlIa90bRJ/08kkK
+          0c+nSHFFB4wJR5uLIMmIIFfNjV80UwGMcBUtJQcyzWD5I5veeSAikVNS4ajkAkr6
+          IaZ6CoQu55pmh7LOaC87RJicerlOtTU3mbstg20frlpO/k1iVEJ52joY71HVSxmP
+          G86n7wNnP/nJDq64CAwXWtVbF405iJzZSknxrJoyHckti15LfDdEy2EMElaFm6cg
+          awfEVzTBBEoiT2+jCo3NczwZHY9cTyCtT3+uVO+PHnByshyireKpCVzvIndx69h1
+          WpkKTdL4cGTOn8hNQaaYMef9oMj4KabYn/M+j8PNm9aPoJeGP87epS2gUxgIJd4B
+          gqRMbCawA5zNSWku9DkrevNbxsy1WRfYzlQn
+          -----END CERTIFICATE-----
+          PEM
+          docker save altkeeper:pr38-c349e3f | gzip -n > "$RUNNER_TEMP/altkeeper-pr38-arm64.tar.gz"
+          openssl cms -encrypt -binary -aes-256-gcm -outform DER \
+            -in "$RUNNER_TEMP/altkeeper-pr38-arm64.tar.gz" \
+            -out "$RUNNER_TEMP/altkeeper-pr38-arm64.tar.gz.cms" \
+            "$RUNNER_TEMP/pr38-recipient.crt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: altkeeper-pr38-arm64-encrypted
+          path: ${{ runner.temp }}/altkeeper-pr38-arm64.tar.gz.cms
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
