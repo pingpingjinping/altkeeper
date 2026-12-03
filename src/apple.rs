@@ -769,20 +769,9 @@ pub async fn prepare_renewal_profile(
     }).collect::<Result<Vec<_>, _>>()?;
 
     let mut app = app.clone();
-    const APP_GROUP_FEATURE: &str = "APG3427HIY";
-    let enabled = app.features.get(APP_GROUP_FEATURE).is_some_and(|value| {
-        value.as_boolean() == Some(true) || value.as_string() == Some("true")
-    });
-    if !assignments.is_empty() && !enabled {
-        // Preserve the portal's existing legacy features when enabling App Groups.
-        let mut features = app.features.clone();
-        features.insert(APP_GROUP_FEATURE.into(), plist::Value::Boolean(true));
-        let updated = sess.update_app_id(team, &app, features, DeveloperDeviceType::Ios)
-            .await.map_err(|e| e.to_string())?;
-        if updated.identifier != app.identifier || updated.app_id_id != app.app_id_id {
-            return Err("Apple returned a different App ID after the capability update.".into());
-        }
-        app = updated;
+    if !assignments.is_empty() {
+        app.ensure_group_feature(sess, team).await
+            .map_err(|error| format!("Could not enable App Groups for the existing App ID: {error}"))?;
     }
     if plan.memory {
         sess.add_increased_memory_limit(team, &app).await.map_err(|e| e.to_string())?;

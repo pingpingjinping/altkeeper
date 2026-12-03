@@ -299,12 +299,9 @@ async fn cmd_renew(
     // Use the shortest remaining lifetime in each app/extension group, so an
     // expiring extension triggers renewal for all related profiles.
     let mut group_days = std::collections::HashMap::new();
-    let days_left = |p: &profile_compat::ProfileStatus<'_>| {
-        p.compatible_until.map_or(-1, |expiry| profile::days_until(expiry, now))
-    };
     for p in &assessments {
         let root = profile::group_root(p.bundle, &bundles, &team_id);
-        let days = days_left(p);
+        let days = p.compatible_until.map_or(-1, |expiry| profile::days_until(expiry, now));
         group_days.entry(root).and_modify(|left: &mut i64| *left = (*left).min(days)).or_insert(days);
     }
 
@@ -327,14 +324,21 @@ async fn cmd_renew(
             say(&format!("   {bundle}: host app not installed, skipping"));
             continue;
         }
-        let days = days_left(p);
+        let profile_status = match p.compatible_until {
+            None => "no verified compatible profile on the iPhone".to_owned(),
+            Some(expiry) if expiry <= now => "compatible profile has expired".to_owned(),
+            Some(expiry) => format!(
+                "compatible profile expires in {} days",
+                profile::days_until(expiry, now),
+            ),
+        };
         if !force && !fallback_renew_all && group_days[root] > min_days {
-            say(&format!("   {bundle}: compatible profile expires in {days} days, no renewal needed"));
+            say(&format!("   {bundle}: {profile_status}, no renewal needed"));
             continue;
         }
         match &p.requirements {
             Ok(requirements) if requirements.has_certificate_reference() => {
-                due.push((bundle, days, requirements));
+                due.push((bundle, profile_status, requirements));
             }
             Ok(_) => reject_profile(bundle,
                 p.latest_issue.clone().map_or(
@@ -373,7 +377,7 @@ async fn cmd_renew(
 
     let mut done = 0;
     let mut missing_app_ids = Vec::new();
-    for (bundle, days, requirements) in due {
+    for (bundle, profile_status, requirements) in due {
         let app = if let Some(existing) = ids.iter().find(|a| a.identifier == bundle) {
             existing.clone()
         } else if register_missing_app_ids && apple::quota_exhausted(available_quantity) {
@@ -384,7 +388,7 @@ async fn cmd_renew(
             missing_app_ids.push(bundle);
             continue;
         } else if register_missing_app_ids && dry_run {
-            say(&format!("   {bundle}: expires in {days} days, WOULD REGISTER missing App ID (dry run)"));
+            say(&format!("   {bundle}: {profile_status}, WOULD REGISTER missing App ID (dry run)"));
             // Simulate the quota consumption so previews of several missing IDs
             // cannot promise more registrations than Apple currently allows.
             if let Some(n) = available_quantity.as_mut() {
@@ -423,10 +427,10 @@ async fn cmd_renew(
             continue;
         };
         if dry_run {
-            say(&format!("   {bundle}: expires in {days} days, WOULD RENEW (dry run)"));
+            say(&format!("   {bundle}: {profile_status}, WOULD RENEW (dry run)"));
             continue;
         }
-        say(&format!("   {bundle}: expires in {days} days, downloading a new profile..."));
+        say(&format!("   {bundle}: {profile_status}, downloading a new profile..."));
         let (bytes, expected, expiry) = match apple::prepare_renewal_profile(&mut sess, &team, &app, requirements, say).await {
             Ok(result) => result,
             Err(error) => {
