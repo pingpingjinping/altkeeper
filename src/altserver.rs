@@ -24,14 +24,14 @@ use std::net::{SocketAddr, TcpListener};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::net::tcp::OwnedWriteHalf;
 
-use crate::{PAIRING_FILE, apple, phone, profile};
+use crate::{PAIRING_FILE, apple, phone, profile, profile_compat};
 
 const SERVICE_TYPE: &str = "_altserver._tcp.local.";
 const MAX_JSON: usize = 4 * 1024 * 1024;
@@ -468,10 +468,15 @@ async fn install_profiles(ctx: &Ctx, req: &Value) -> Value {
             Ok(l) => l,
             Err(code) => return error(code),
         };
-        for blob in blobs {
-            let name = profile::parse(&blob)
-                .map(|p| p.bundle_id.unwrap_or(p.name))
-                .unwrap_or_else(|| "?".into());
+        let verified = match verify_refresh_profiles(&mut link, &blobs).await {
+            Ok(profiles) => profiles,
+            Err(err) => {
+                log(&format!("AltStore refresh rejected: {err}"));
+                return error(ERR_INSTALLATION_FAILED);
+            }
+        };
+        for (blob, profile) in blobs.into_iter().zip(verified) {
+            let name = profile.bundle_id.unwrap_or(profile.name);
             if let Err(e) = link.install_profile(blob).await {
                 log(&crate::tr!(format!("profilo {name} non installato: {e:?}"), format!("profile {name} failed to install: {e:?}")));
                 return error(ERR_INSTALLATION_FAILED);
@@ -486,6 +491,33 @@ async fn install_profiles(ctx: &Ctx, req: &Value) -> Value {
         ));
     }
     simple("InstallProvisioningProfilesResponse")
+}
+
+/// AltStore's Refresh All supplies profiles rather than an IPA. Check the
+/// whole batch before sending any of it to misagent.
+async fn verify_refresh_profiles(
+    link: &mut phone::PhoneLink,
+    blobs: &[Vec<u8>],
+) -> Result<Vec<profile::PhoneProfile>, String> {
+    let profiles = blobs.iter().map(|blob| profile::parse_cms(blob)
+        .ok_or_else(|| "Incoming provisioning profile has no readable CMS payload.".to_owned()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let history = phone::with_timeout("Installed profile lookup", Duration::from_secs(15),
+        crate::phone_profiles(link)).await?;
+    let apps = phone::with_timeout("Installed app lookup", Duration::from_secs(15),
+        link.installed_apps()).await?;
+    let udid = link.provisioning_udid().await?;
+    for candidate in &profiles {
+        let team = candidate.team_id.as_deref().ok_or("Incoming profile has no Team ID.")?;
+        let bundle = candidate.bundle_id.as_deref().ok_or("Incoming profile has no Bundle ID.")?;
+        let backups = profile::saved_backups(Path::new(crate::SAVED_DIR), team);
+        let requirements = profile_compat::SigningRequirements::for_bundle(
+            history.iter().chain(&backups), &apps, team, bundle, &udid,
+        ).map_err(|reason| format!("{bundle}: {reason}"))?;
+        requirements.check_new(candidate, SystemTime::now())
+            .map_err(|reason| format!("{bundle}: {reason}"))?;
+    }
+    Ok(profiles)
 }
 
 async fn remove_profiles(ctx: &Ctx, req: &Value) -> Value {

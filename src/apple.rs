@@ -6,12 +6,13 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use isideload::{
-    anisette::{AnisetteProvider, remote_v3::{ALTKEEPER_LOCAL_V3_URL, ANISETTE_STATE_KEY, DEFAULT_ANISETTE_V3_URL, RemoteV3AnisetteProvider}},
+    anisette::{AnisetteProvider, remote_v3::{ALTKEEPER_LOCAL_V3_URL, ANISETTE_STATE_KEY, RemoteV3AnisetteProvider}},
     auth::apple_account::{AppleAccount, TwoFactorCallbackParams, TwoFactorCallbackResponse},
     dev::{
+        app_groups::AppGroupsApi,
         app_ids::{AppId, AppIdsApi, Profile},
         devices::DevicesApi,
         developer_session::DeveloperSession,
@@ -21,6 +22,7 @@ use isideload::{
     sideload::{SideloaderBuilder, builder::MaxCertsBehavior},
     util::{callbacks::MaxCertsCallbackBox, fs_storage::FsStorage},
 };
+pub use isideload::anisette::remote_v3::DEFAULT_ANISETTE_V3_URL;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -29,6 +31,7 @@ use crate::phone::dbg;
 const ACCOUNT_FILE: &str = "account.json";
 const STATE_DIR: &str = "state";
 pub const LOCAL_ANISETTE_URL: &str = ALTKEEPER_LOCAL_V3_URL;
+const PREVIOUS_DEFAULT_ANISETTE_URL: &str = "https://ani.jkcoxson.com";
 const ANISETTE_URL_FILE: &str = "anisette-url";
 const ANISETTE_EFFECTIVE_URL_FILE: &str = "anisette-effective-url";
 const ANISETTE_IDENTITIES_DIR: &str = "anisette-identities";
@@ -173,7 +176,7 @@ pub fn save_anisette_choice(dir: &Path, new_url: Option<&str>) -> Result<Anisett
     };
     // Older builds may have an identity without an effective URL marker.
     // Migrate it using the current choice before changing that choice.
-    prepare_anisette_storage(dir, &previous.url)?;
+    prepare_anisette_storage(dir, &previous)?;
     let state = dir.join(STATE_DIR);
     let file = state.join(ANISETTE_URL_FILE);
     match validated {
@@ -224,7 +227,7 @@ fn create_private_dir(path: &Path) -> Result<(), String> {
     crate::fsperm::restrict_dir(path).map_err(dbg)
 }
 
-fn prepare_anisette_storage(dir: &Path, url: &str) -> Result<PathBuf, String> {
+fn prepare_anisette_storage(dir: &Path, choice: &AnisetteChoice) -> Result<PathBuf, String> {
     let state = dir.join(STATE_DIR);
     let identities = state.join(ANISETTE_IDENTITIES_DIR);
     create_private_dir(&state)?;
@@ -244,7 +247,16 @@ fn prepare_anisette_storage(dir: &Path, url: &str) -> Result<PathBuf, String> {
         if legacy.try_exists().map_err(dbg)? {
             let legacy_url = match fs::read_to_string(state.join(ANISETTE_EFFECTIVE_URL_FILE)) {
                 Ok(marker) => anisette_url(Some(&marker)).ok().flatten(),
-                Err(error) if error.kind() == ErrorKind::NotFound => Some(url.to_owned()),
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    // Store an unmarked identity from the old implicit default
+                    // under that server's URL before starting a Mac identity.
+                    let previous = if choice.source == "default" {
+                        PREVIOUS_DEFAULT_ANISETTE_URL
+                    } else {
+                        &choice.url
+                    };
+                    Some(previous.to_owned())
+                }
                 Err(error) => return Err(dbg(error)),
             };
             let mut destination = legacy.with_extension("legacy");
@@ -262,14 +274,14 @@ fn prepare_anisette_storage(dir: &Path, url: &str) -> Result<PathBuf, String> {
         }
     }
 
-    let selected = server_identity_dir(&identities, url);
+    let selected = server_identity_dir(&identities, &choice.url);
     create_private_dir(&selected)?;
     Ok(selected)
 }
 
 fn anisette_provider(dir: &Path) -> Result<RemoteV3AnisetteProvider, String> {
     let choice = anisette_choice(dir)?;
-    let storage = prepare_anisette_storage(dir, &choice.url)?;
+    let storage = prepare_anisette_storage(dir, &choice)?;
     build_anisette_provider(dir, &choice.url, storage)
 }
 
@@ -352,7 +364,7 @@ fn retire_anisette_state(storage: &Path) -> Result<bool, String> {
 /// non cancella l'identità del server a mano.
 pub async fn anisette_for_altstore(dir: &Path) -> Result<serde_json::Value, String> {
     let choice = anisette_choice(dir)?;
-    let storage = prepare_anisette_storage(dir, &choice.url)?;
+    let storage = prepare_anisette_storage(dir, &choice)?;
     let provider = || build_anisette_provider(dir, &choice.url, storage.clone());
     match anisette_for_altstore_once(provider()?).await {
         Err(e) if needs_reprovision(&e) => {
@@ -703,7 +715,7 @@ pub async fn register_renewal_app_id(
         .map_err(|e| e.to_string())
 }
 
-pub async fn download_profile(
+async fn download_profile(
     sess: &mut DeveloperSession,
     team: &DeveloperTeam,
     app: &AppId,
@@ -711,6 +723,67 @@ pub async fn download_profile(
     sess.download_team_provisioning_profile(team, app, DeveloperDeviceType::Ios)
         .await
         .map_err(|e| e.to_string())
+}
+
+async fn download_renewal_profile(
+    sess: &mut DeveloperSession,
+    team: &DeveloperTeam,
+    app: &AppId,
+) -> Result<(Vec<u8>, crate::profile::PhoneProfile), String> {
+    let issued = download_profile(sess, team, app).await?;
+    let bytes: Vec<u8> = issued.encoded_profile.into();
+    let profile = crate::profile::parse_cms(&bytes)
+        .ok_or("Downloaded provisioning profile has no readable CMS payload.")?;
+    if issued.app_id_id != app.app_id_id || !profile.uuid.eq_ignore_ascii_case(&issued.uuid)
+        || profile.uuid.is_empty()
+    {
+        return Err("Apple returned provisioning profile metadata for a different App ID or UUID.".into());
+    }
+    Ok((bytes, profile))
+}
+
+pub async fn prepare_renewal_profile(
+    sess: &mut DeveloperSession,
+    team: &DeveloperTeam,
+    app: &AppId,
+    requirements: &crate::profile_compat::SigningRequirements<'_>,
+    say: &mut dyn FnMut(&str),
+) -> Result<(Vec<u8>, crate::profile::PhoneProfile, SystemTime), String> {
+    let (bytes, first) = download_renewal_profile(sess, team, app).await?;
+    let plan = requirements.repair_plan(&first, SystemTime::now())?;
+    if !plan.needed() {
+        let expiry = requirements.check_new(&first, SystemTime::now())?;
+        return Ok((bytes, first, expiry));
+    }
+
+    say(&format!("      Apple issued an incompatible profile ({}); restoring required capabilities.",
+        requirements.missing(&first).join(", ")));
+    let groups = if plan.groups.is_empty() {
+        Vec::new()
+    } else {
+        sess.list_app_groups(team, DeveloperDeviceType::Ios).await.map_err(|e| e.to_string())?
+    };
+    let assignments = plan.groups.iter().map(|id| {
+        groups.iter().find(|group| group.identifier == *id && !group.application_group.is_empty())
+            .ok_or_else(|| format!("Required App Group {id} is unavailable on this Apple team."))
+    }).collect::<Result<Vec<_>, _>>()?;
+
+    let mut app = app.clone();
+    if !assignments.is_empty() {
+        app.ensure_group_feature(sess, team).await
+            .map_err(|error| format!("Could not enable App Groups for the existing App ID: {error}"))?;
+    }
+    if plan.memory {
+        sess.add_increased_memory_limit(team, &app).await.map_err(|e| e.to_string())?;
+    }
+    if !assignments.is_empty() {
+        sess.assign_app_groups(team, &assignments, &app, DeveloperDeviceType::Ios)
+            .await.map_err(|e| e.to_string())?;
+    }
+    let (bytes, updated) = download_renewal_profile(sess, team, &app).await?;
+    let expiry = requirements.check_new(&updated, SystemTime::now())?;
+    plan.verify_preserved(&first, &updated)?;
+    Ok((bytes, updated, expiry))
 }
 
 pub struct SignedApp {
@@ -810,7 +883,7 @@ mod local_choice_tests {
     use super::*;
 
     #[test]
-    fn upgrade_preserves_both_identities_when_switching_servers() {
+    fn upgrade_preserves_old_default_local_and_mac_identities() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join(STATE_DIR);
         fs::create_dir(&state).unwrap();
@@ -819,26 +892,35 @@ mod local_choice_tests {
         let stale = legacy.with_extension("stale");
         fs::write(&stale, b"legacy backup").unwrap();
 
-        save_anisette_choice(dir.path(), Some(LOCAL_ANISETTE_URL)).unwrap();
-        let local = prepare_anisette_storage(dir.path(), LOCAL_ANISETTE_URL)
+        let local_choice = save_anisette_choice(dir.path(), Some(LOCAL_ANISETTE_URL)).unwrap();
+        let local = prepare_anisette_storage(dir.path(), &local_choice)
             .unwrap().join(ANISETTE_STATE_KEY);
         assert!(!local.exists());
         fs::write(&local, b"local identity").unwrap();
 
-        save_anisette_choice(dir.path(), None).unwrap();
-        let external = prepare_anisette_storage(dir.path(), DEFAULT_ANISETTE_V3_URL)
+        let mac_choice = save_anisette_choice(dir.path(), None).unwrap();
+        assert_eq!(mac_choice.url, "https://mac-ani.jkcoxson.com");
+        assert_eq!(mac_choice.source, "default");
+        let mac = prepare_anisette_storage(dir.path(), &mac_choice)
             .unwrap().join(ANISETTE_STATE_KEY);
-        assert_eq!(fs::read(&external).unwrap(), b"existing external identity");
+        assert!(!mac.exists());
+        fs::write(&mac, b"Mac identity").unwrap();
         assert!(!legacy.exists());
         assert_eq!(fs::read(&stale).unwrap(), b"legacy backup");
 
+        let previous_choice = save_anisette_choice(dir.path(), Some(PREVIOUS_DEFAULT_ANISETTE_URL)).unwrap();
+        assert_eq!(previous_choice.source, "file");
+        let previous = prepare_anisette_storage(dir.path(), &previous_choice)
+            .unwrap().join(ANISETTE_STATE_KEY);
+        assert_eq!(fs::read(previous).unwrap(), b"existing external identity");
+
         let choice = save_anisette_choice(dir.path(), Some("http://127.0.0.1:8788/")).unwrap();
         assert_eq!(choice.url, LOCAL_ANISETTE_URL);
-        let selected = prepare_anisette_storage(dir.path(), &choice.url)
+        let selected = prepare_anisette_storage(dir.path(), &choice)
             .unwrap().join(ANISETTE_STATE_KEY);
         assert_eq!(selected, local);
         assert_eq!(fs::read(&selected).unwrap(), b"local identity");
-        assert_eq!(fs::read(&external).unwrap(), b"existing external identity");
+        assert_eq!(fs::read(&mac).unwrap(), b"Mac identity");
     }
 
     #[test]
@@ -849,10 +931,12 @@ mod local_choice_tests {
         fs::write(state.join(ANISETTE_STATE_KEY), b"existing local identity").unwrap();
         fs::write(state.join(ANISETTE_EFFECTIVE_URL_FILE), LOCAL_ANISETTE_URL).unwrap();
 
-        let external = prepare_anisette_storage(dir.path(), DEFAULT_ANISETTE_V3_URL).unwrap();
+        let external_choice = anisette_choice(dir.path()).unwrap();
+        let external = prepare_anisette_storage(dir.path(), &external_choice).unwrap();
         assert!(!external.join(ANISETTE_STATE_KEY).exists());
         fs::write(external.join(ANISETTE_STATE_KEY), b"external identity").unwrap();
-        let local = prepare_anisette_storage(dir.path(), LOCAL_ANISETTE_URL).unwrap();
+        let local_choice = save_anisette_choice(dir.path(), Some(LOCAL_ANISETTE_URL)).unwrap();
+        let local = prepare_anisette_storage(dir.path(), &local_choice).unwrap();
         assert_eq!(fs::read(local.join(ANISETTE_STATE_KEY)).unwrap(), b"existing local identity");
 
         assert!(retire_anisette_state(&local).unwrap());
@@ -870,7 +954,8 @@ mod local_choice_tests {
         fs::write(state.join(ANISETTE_STATE_KEY), b"unknown identity").unwrap();
         fs::write(state.join(ANISETTE_EFFECTIVE_URL_FILE), "").unwrap();
 
-        let external = prepare_anisette_storage(dir.path(), DEFAULT_ANISETTE_V3_URL).unwrap();
+        let external_choice = anisette_choice(dir.path()).unwrap();
+        let external = prepare_anisette_storage(dir.path(), &external_choice).unwrap();
         assert!(!external.join(ANISETTE_STATE_KEY).exists());
         assert_eq!(fs::read(state.join("anisette_state.legacy")).unwrap(), b"unknown identity");
     }

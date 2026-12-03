@@ -264,16 +264,20 @@ impl PhoneLink {
     }
 
     /// Installed user-app bundle IDs, not Apple Developer App IDs or provisioning profiles.
-    /// Fail closed on a lookup error: unattended renewal must never guess.
     pub async fn installed_app_ids(&mut self) -> Result<HashSet<String>, String> {
-        let apps = match self {
+        Ok(self.installed_apps().await?.into_keys().collect())
+    }
+
+    /// Lookup includes iOS's installed Entitlements and SignerIdentity metadata.
+    pub async fn installed_apps(&mut self) -> Result<crate::profile_compat::InstalledApps, String> {
+        match self {
             Self::Legacy { provider, .. }
             | Self::Rsd {
                 usb: Some(provider),
                 ..
             } => {
                 let mut client = InstallationProxyClient::connect(provider).await.map_err(dbg)?;
-                client.get_apps(Some("User"), None).await.map_err(dbg)?
+                client.get_apps(Some("User"), None).await.map_err(dbg)
             }
             Self::Rsd {
                 adapter,
@@ -282,10 +286,14 @@ impl PhoneLink {
                 ..
             } => {
                 let mut client = InstallationProxyClient::connect_rsd(adapter, hs).await.map_err(dbg)?;
-                client.get_apps(Some("User"), None).await.map_err(dbg)?
+                client.get_apps(Some("User"), None).await.map_err(dbg)
             }
-        };
-        Ok(apps.into_keys().collect())
+        }
+    }
+
+    pub async fn provisioning_udid(&mut self) -> Result<String, String> {
+        with_timeout("Device identity lookup", Duration::from_secs(15), self.device_identity())
+            .await.map(|(_, udid, _)| udid)
     }
 
     pub async fn install_profile(&mut self, profile: Vec<u8>) -> Result<(), String> {

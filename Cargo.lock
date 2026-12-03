@@ -77,6 +77,7 @@ dependencies = [
 name = "altkeeper"
 version = "0.2.0"
 dependencies = [
+ "apple-codesign-quick",
  "axum",
  "base64 0.21.7",
  "chrono",
@@ -97,6 +98,7 @@ dependencies = [
  "tokio",
  "tracing-subscriber",
  "uuid",
+ "x509-parser",
  "zip",
 ]
 

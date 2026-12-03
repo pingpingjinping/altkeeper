@@ -545,15 +545,11 @@ entrambi vince `ALTKEEPER_*`). `altkeeper --version` stampa la versione.
 - **AltStore dice "AltServer could not be found"**: vedi il passo 4. Controlla che il server sia
   acceso, sulla stessa rete, che AltStore abbia il permesso Rete locale, e leggi l'output del server.
 - **AltStore mostra un errore e nel log compare `not provisioned for this server (-45061)` o
-  `reprovision required`**: il server anisette pubblico predefinito non accetta l'identità salvata in
-  `state/anisette_state` (il server è cambiato o ha problemi). Metti da parte il file
-  (`mv state/anisette_state state/anisette_state.old`) e avvia con un altro server, per esempio
-  `ALTKEEPER_ANISETTE_URL=https://ani3.stikstore.app altkeeper altserver`. Si segnala che funziona
-  anche `https://mac-ani.jkcoxson.com`. Lascia la variabile impostata in modo permanente (profilo
-  della shell, `.env` del compose, oppure `Environment=` in un'unità systemd), altrimenti al prossimo
-  avvio si torna al server predefinito. Dopo la creazione della nuova identità Apple può chiedere di
-  nuovo un codice di verifica. I server pubblici vanno e vengono: se fallisce ancora, prova un altro,
-  oppure usane uno tuo (`anisette-v3-server`).
+  `reprovision required`**: il server Anisette ha rifiutato l'identità di provisioning salvata.
+  Il server predefinito è `https://mac-ani.jkcoxson.com`. Puoi scegliere un altro server
+  dall'interfaccia web o impostare una variabile d'ambiente, per esempio
+  `ALTKEEPER_ANISETTE_URL=https://ani3.stikstore.app altkeeper altserver`. AltKeeper conserva
+  un'identità per ogni URL. Dopo il cambio Apple può chiedere un codice di verifica.
 - **Un refresh da AltStore sembra bloccato subito dopo `PrepareAppRequest`**: AltStore manda prima
   l'app al server, e può pesare ben più di 100 MB. Con un Wi-Fi debole ci vogliono minuti; il server
   scrive `app in arrivo: X di Y byte` ogni pochi secondi mentre arriva, e rinuncia dopo 10 minuti in

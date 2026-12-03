@@ -5,7 +5,7 @@ use crate::{
         normalize_app_names,
         teams::DeveloperTeam,
     },
-    util::plist::{PlistDataExtract, SensitivePlistAttachment},
+    util::plist::SensitivePlistAttachment,
 };
 use plist::{Data, Date, Dictionary, Value};
 use plist_macro::plist;
@@ -226,19 +226,53 @@ impl AppId {
         dev_session: &mut DeveloperSession,
         team: &DeveloperTeam,
     ) -> Result<(), Report> {
-        let app_group_feature_enabled = self.features.get_bool("APG3427HIY")?;
-
-        if !app_group_feature_enabled {
-            let body = plist!(dict {
-                "APG3427HIY": true,
-            });
-            let new_features = dev_session
-                .update_app_id(team, self, body, None)
-                .await?
-                .features;
-            self.features = new_features;
+        if let Some(features) = app_groups_feature_update(&self.features) {
+            let updated = dev_session.update_app_id(team, self, features, None).await?;
+            if updated.identifier != self.identifier || updated.app_id_id != self.app_id_id {
+                bail!("Apple returned a different App ID after enabling App Groups");
+            }
+            self.features = updated.features;
         }
 
         Ok(())
+    }
+}
+
+fn app_groups_feature_update(features: &Dictionary) -> Option<Dictionary> {
+    let enabled = features.get("APG3427HIY").is_some_and(|value| {
+        value.as_boolean() == Some(true)
+            || value
+                .as_string()
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"))
+    });
+    // Some features reported by Apple are ineligible for writes by this team.
+    (!enabled).then(|| plist!(dict { "APG3427HIY": true }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_groups_update_only_sends_the_requested_feature() {
+        let mut reported = plist!(dict {
+            "push": false,
+            "gameCenter": true,
+            "increasedMemoryLimit": true,
+        });
+        let expected = plist!(dict { "APG3427HIY": true });
+        assert_eq!(app_groups_feature_update(&reported), Some(expected.clone()));
+
+        reported.insert("APG3427HIY".into(), Value::Boolean(false));
+        assert_eq!(app_groups_feature_update(&reported), Some(expected));
+    }
+
+    #[test]
+    fn an_enabled_app_groups_feature_does_not_need_an_update() {
+        for value in [Value::Boolean(true), Value::String("True".into())] {
+            let mut reported = Dictionary::new();
+            reported.insert("APG3427HIY".into(), value);
+            assert_eq!(app_groups_feature_update(&reported), None);
+        }
     }
 }

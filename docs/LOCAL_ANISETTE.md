@@ -1,14 +1,14 @@
 # Optional local Anisette V3
 
-Existing installations keep their effective external server, environment override,
-Apple account, pairing, certificates and volume layout. The default stays
-`https://ani.jkcoxson.com`; no automatic migration to local mode takes place.
+The default external Anisette V3 server is `https://mac-ani.jkcoxson.com`.
+Explicitly saved URLs and environment overrides take precedence. The local
+server is available through the dashboard or an environment override.
 
 Choose one of the following in the existing Anisette settings:
 
 | Choice | Effective URL |
 | --- | --- |
-| External Anisette server | https://ani.jkcoxson.com |
+| External Anisette server | https://mac-ani.jkcoxson.com |
 | AltKeeper local Anisette server | http://127.0.0.1:8788 |
 | Custom URL | Existing user-supplied http(s) V3 server |
 
