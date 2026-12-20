@@ -238,11 +238,15 @@
     <label for="anisette-mode" data-i18n="Anisette server type">Anisette server type</label>
     <select id="anisette-mode">
       <option value="external" data-i18n="External Anisette server">External Anisette server</option>
-      <option value="local" data-i18n="AltKeeper local Anisette server">AltKeeper local Anisette server</option>
+      <option value="local" data-i18n="Local Anisette server">Local Anisette server</option>
       <option value="custom" data-i18n="Custom URL">Custom URL</option>
     </select>
+    <div id="anisette-preset-wrap">
+      <label for="anisette-preset" data-i18n="Server list">Server list</label>
+      <select id="anisette-preset"></select>
+    </div>
     <p class="muted" id="anisette-local-status" role="status" aria-live="polite"></p>
-    <p class="muted" data-i18n="Local mode downloads Apple native libraries on first use. It never falls back to an external server automatically.">Local mode downloads Apple native libraries on first use. It never falls back to an external server automatically.</p>
+    <p class="muted" id="anisette-local-note" data-i18n="Local mode downloads Apple native libraries on first use. It never falls back to an external server automatically.">Local mode downloads Apple native libraries on first use. It never falls back to an external server automatically.</p>
     <label for="anisette-url" data-i18n="Anisette server URL">Anisette server URL</label>
     <input type="url" id="anisette-url" placeholder="https://" autocapitalize="off" spellcheck="false" autocomplete="off">
     <div class="row action-row" style="margin-top:10px">
@@ -378,9 +382,14 @@ Object.assign(KO, {
   "Anisette server": "Anisette 인증 서버",
   "Anisette server type": "Anisette 서버 종류",
   "External Anisette server": "외부 Anisette 서버",
+  "Local Anisette server": "내부 Anisette 서버",
   "AltKeeper local Anisette server": "AltKeeper 자체 Anisette 서버",
+  "Server list": "서버 목록",
+  "Local Docker anisette-server-rs (127.0.0.1:6969)": "로컬 Docker anisette-server-rs (127.0.0.1:6969)",
+  "AltKeeper built-in local server (127.0.0.1:8788)": "AltKeeper 자체 내장 서버 (127.0.0.1:8788)",
   "Custom URL": "사용자 지정 URL",
-  "Local mode downloads Apple native libraries on first use. It never falls back to an external server automatically.": "자체 서버는 처음 사용할 때 Apple 네이티브 라이브러리를 내려받습니다. 실패해도 외부 서버로 자동 전환하지 않습니다.",
+  "Local mode downloads Apple native libraries on first use. It never falls back to an external server automatically.": "자체 내장 서버(8788)는 처음 사용할 때 Apple 네이티브 라이브러리를 내려받습니다. 실패해도 외부 서버로 자동 전환하지 않습니다.",
+  "Uses a separate local Docker container (e.g. anisette-server-rs --backend macos --v3-only) listening on 127.0.0.1:6969.": "127.0.0.1:6969에서 실행 중인 별도 로컬 Docker 컨테이너(예: anisette-server-rs --backend macos --v3-only)에 연결합니다.",
   "Local server: ": "자체 서버: ",
   "stopped": "중지됨", "starting": "준비·다운로드 중", "running": "실행 중", "unavailable": "사용 불가",
   "The server supplies Apple authentication metadata. Changing servers may require fresh Apple verification. Your existing identity is kept as a stale backup.": "Apple 인증용 정보를 제공하는 서버입니다. 변경 시 Apple 재인증이 필요할 수 있으며 기존 인증 상태는 .stale 백업으로 보관합니다.",
@@ -731,14 +740,20 @@ function render(s) {
   const anisette = s.anisette || {};
   if (anisette.default_url) $("anisette-url").placeholder = anisette.default_url;
   if (!anisetteDraftDirty && typeof anisette.url === "string") {
+    const mode = classifyAnisetteMode(anisette.url, anisette.default_url);
+    $("anisette-mode").value = mode;
+    syncAnisettePresetOptions(mode, anisette.url, anisette.default_url);
     $("anisette-url").value = anisette.url;
-    $("anisette-mode").value = anisette.url === "http://127.0.0.1:8788" ? "local" :
-      anisette.url === anisette.default_url ? "external" : "custom";
+  } else {
+    syncAnisettePresetOptions($("anisette-mode").value, $("anisette-preset").value || $("anisette-url").value, anisette.default_url);
   }
+  const anisetteMode = $("anisette-mode").value;
   $("anisette-mode").disabled = !!anisette.locked || !!s.busy;
-  $("anisette-url").disabled = !!anisette.locked || !!s.busy || $("anisette-mode").value !== "custom";
+  $("anisette-preset").disabled = !!anisette.locked || !!s.busy || anisetteMode === "custom";
+  $("anisette-url").disabled = !!anisette.locked || !!s.busy || anisetteMode !== "custom";
   const local = anisette.local || {state: "stopped"};
   $("anisette-local-status").textContent = t("Local server: ") + t(local.state) + (local.error ? " — " + local.error : "");
+  updateAnisetteLocalHint(anisetteMode, selectedAnisetteUrl());
   $("anisette-source").textContent = anisette.error || (t("Current source: ") + (anisette.source || "-"));
   $("anisette-save").disabled = !!anisette.locked || !!s.busy;
   $("anisette-clear").disabled = !!anisette.locked || !!s.busy;
@@ -939,14 +954,98 @@ $("auto-disable").onclick = () => {
     autoSavePending = true;
   }, "auto-error");
 };
-function selectedAnisetteUrl() {
-  return $("anisette-mode").value === "local" ? "http://127.0.0.1:8788" :
-    $("anisette-mode").value === "external" ? state?.anisette?.default_url ?? "" : $("anisette-url").value.trim();
+const ANISETTE_EXTERNAL_PRESETS = [
+  { url: "https://ani.sidestore.io", label: "SideStore (.io) — ani.sidestore.io" },
+  { url: "https://new.ani.sidestore.io", label: "SideStore (New) — new.ani.sidestore.io" },
+  { url: "https://ani.iloader.app", label: "iloader — ani.iloader.app" },
+  { url: "https://ani2.iloader.app", label: "iloader (secondary) — ani2.iloader.app" },
+  { url: "https://ani3.stikstore.app", label: "StikStore — ani3.stikstore.app" },
+  { url: "https://ani.sidestore.app", label: "SideStore (.app) — ani.sidestore.app" },
+  { url: "https://ani.sidestore.zip", label: "SideStore (.zip) — ani.sidestore.zip" },
+  { url: "https://ani.846969.xyz", label: "SideStore (.xyz) — ani.846969.xyz" },
+  { url: "https://anisette.lillq.me", label: "Lill q — anisette.lillq.me" },
+  { url: "https://mac-ani.jkcoxson.com", label: "jkcoxson (Mac) — mac-ani.jkcoxson.com" },
+];
+const ANISETTE_LOCAL_PRESETS = [
+  { url: "http://127.0.0.1:6969", labelKey: "Local Docker anisette-server-rs (127.0.0.1:6969)" },
+  { url: "http://127.0.0.1:8788", labelKey: "AltKeeper built-in local server (127.0.0.1:8788)" },
+];
+function anisettePresetsFor(mode, defaultUrl) {
+  if (mode === "local") {
+    return ANISETTE_LOCAL_PRESETS.map(item => ({ url: item.url, label: t(item.labelKey) }));
+  }
+  if (mode === "external") {
+    const items = ANISETTE_EXTERNAL_PRESETS.slice();
+    if (defaultUrl && !items.some(item => item.url === defaultUrl)) {
+      items.unshift({ url: defaultUrl, label: defaultUrl });
+    }
+    return items;
+  }
+  return [];
 }
+function classifyAnisetteMode(url, defaultUrl) {
+  if (ANISETTE_LOCAL_PRESETS.some(item => item.url === url)) return "local";
+  if (url === defaultUrl || ANISETTE_EXTERNAL_PRESETS.some(item => item.url === url)) return "external";
+  return "custom";
+}
+function syncAnisettePresetOptions(mode, preferredUrl, defaultUrl) {
+  const wrap = $("anisette-preset-wrap");
+  const select = $("anisette-preset");
+  const presets = anisettePresetsFor(mode, defaultUrl);
+  wrap.hidden = presets.length === 0;
+  if (!presets.length) return;
+  const signature = mode + "|" + locale + "|" + presets.map(p => p.url + "=" + p.label).join(",");
+  if (select.dataset.signature !== signature) {
+    select.replaceChildren();
+    for (const item of presets) {
+      const option = document.createElement("option");
+      option.value = item.url;
+      option.textContent = item.label;
+      select.appendChild(option);
+    }
+    select.dataset.signature = signature;
+  }
+  if (presets.some(item => item.url === preferredUrl)) {
+    select.value = preferredUrl;
+  } else if (!presets.some(item => item.url === select.value)) {
+    select.value = presets[0].url;
+  }
+}
+function updateAnisetteLocalHint(mode, url) {
+  const builtin = mode === "local" && url === "http://127.0.0.1:8788";
+  const dockerLocal = mode === "local" && url === "http://127.0.0.1:6969";
+  $("anisette-local-status").hidden = !builtin;
+  $("anisette-local-note").hidden = !builtin && !dockerLocal;
+  if (builtin) {
+    $("anisette-local-note").textContent = t("Local mode downloads Apple native libraries on first use. It never falls back to an external server automatically.");
+  } else if (dockerLocal) {
+    $("anisette-local-note").textContent = t("Uses a separate local Docker container (e.g. anisette-server-rs --backend macos --v3-only) listening on 127.0.0.1:6969.");
+  }
+}
+function selectedAnisetteUrl() {
+  const mode = $("anisette-mode").value;
+  if (mode === "custom") return $("anisette-url").value.trim();
+  const preset = $("anisette-preset")?.value;
+  if (preset) return preset;
+  return mode === "local" ? ANISETTE_LOCAL_PRESETS[0].url : (state?.anisette?.default_url ?? ANISETTE_EXTERNAL_PRESETS[0].url);
+}
+syncAnisettePresetOptions("external", "", "");
+updateAnisetteLocalHint("external", selectedAnisetteUrl());
 $("anisette-mode").onchange = () => {
   anisetteDraftDirty = true;
-  if ($("anisette-mode").value !== "custom") $("anisette-url").value = selectedAnisetteUrl();
-  $("anisette-url").disabled = $("anisette-mode").value !== "custom";
+  const mode = $("anisette-mode").value;
+  const defaultUrl = state?.anisette?.default_url ?? "";
+  syncAnisettePresetOptions(mode, $("anisette-url").value.trim(), defaultUrl);
+  if (mode !== "custom") $("anisette-url").value = selectedAnisetteUrl();
+  const lockedOrBusy = !!(state?.anisette?.locked || state?.busy);
+  $("anisette-preset").disabled = lockedOrBusy || mode === "custom";
+  $("anisette-url").disabled = lockedOrBusy || mode !== "custom";
+  updateAnisetteLocalHint(mode, selectedAnisetteUrl());
+};
+$("anisette-preset").onchange = () => {
+  anisetteDraftDirty = true;
+  $("anisette-url").value = $("anisette-preset").value;
+  updateAnisetteLocalHint($("anisette-mode").value, selectedAnisetteUrl());
 };
 $("anisette-url").oninput = () => { anisetteDraftDirty = true; };
 $("anisette-save").onclick = async () => {
