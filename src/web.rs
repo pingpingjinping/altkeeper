@@ -304,7 +304,7 @@ fn retryable_renew_error(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
     !["2fa", "incorrect password", "invalid password", "invalid credentials",
       "unauthorized", "forbidden", "rate.limit", "too many requests", "429",
-      "apple id sign-in", "apple id login"].iter().any(|part| lower.contains(part))
+      "apple id sign-in", "apple id login", "login apple id non riuscito"].iter().any(|part| lower.contains(part))
 }
 
 fn validate_discord_webhook(url: &str) -> bool {
@@ -2043,9 +2043,35 @@ fn friendly_error(err: &str) -> String {
     }
 }
 
+fn extract_report_detail(detail: &str, apple_login: bool) -> String {
+    if apple_login {
+        let lower = detail.to_ascii_lowercase();
+        if lower.contains("-20101") || lower.contains("entered incorrectly") {
+            return "Incorrect Apple ID or password.".into();
+        }
+        if lower.contains("429") || lower.contains("too many requests") {
+            return "Apple is rate-limiting requests. Wait a while, then try once.".into();
+        }
+        if lower.contains("aborted") || lower.contains("abort") {
+            return "Sign-in canceled: the code did not arrive in time.".into();
+        }
+    }
+    if let Some(last) = detail
+        .lines()
+        .filter(|l| l.contains('●'))
+        .last()
+        .map(|l| l.trim().trim_start_matches('●').trim())
+        .filter(|l| !l.is_empty())
+    {
+        return last.to_string();
+    }
+    detail.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn short_error(err: &str) -> String {
-    // Signing reports can start with an empty heading and put the actual
-    // certificate/IPA/App ID cause below it. Do not discard those lines.
+    // Multi-line reports from isideload start with a heading followed by a
+    // newline and bullet causes. Preserve the actual cause instead of trimming
+    // everything after the first line.
     let trimmed = err.trim_start();
     if let Some(detail) = trimmed.strip_prefix("firma dell'app non riuscita:")
         .or_else(|| trimmed.strip_prefix("App signing failed:"))
@@ -2053,18 +2079,27 @@ fn short_error(err: &str) -> String {
         let detail = detail.split_whitespace().collect::<Vec<_>>().join(" ");
         return format!("App signing failed: {detail}").chars().take(1200).collect();
     }
+    for (it_prefix, en_prefix, heading, apple_login) in [
+        ("login Apple ID non riuscito:", "Apple ID sign-in failed:", "Apple ID sign-in failed", true),
+        ("sessione sviluppatore non riuscita:", "Developer session failed:", "Developer session failed", false),
+        ("registrazione iPhone non riuscita:", "iPhone registration failed:", "iPhone registration failed", false),
+    ] {
+        if let Some(detail) = trimmed.strip_prefix(it_prefix).or_else(|| trimmed.strip_prefix(en_prefix)) {
+            let cause = extract_report_detail(detail, apple_login);
+            let message = if cause.is_empty() {
+                heading.to_string()
+            } else {
+                format!("{heading}: {cause}")
+            };
+            return message.chars().take(400).collect();
+        }
+    }
     let one_line = err
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
         .unwrap_or(err);
-    let translated = if let Some(detail) = one_line.strip_prefix("login Apple ID non riuscito: ") {
-        format!("Apple ID sign-in failed: {detail}")
-    } else if let Some(detail) = one_line.strip_prefix("sessione sviluppatore non riuscita: ") {
-        format!("Developer session failed: {detail}")
-    } else if let Some(detail) = one_line.strip_prefix("registrazione iPhone non riuscita: ") {
-        format!("iPhone registration failed: {detail}")
-    } else if one_line.starts_with("pairing con l'iPhone non riuscito") {
+    let translated = if one_line.starts_with("pairing con l'iPhone non riuscito") {
         "iPhone pairing failed. Set it up again over USB.".to_string()
     } else if one_line.starts_with("manca account.json: ") {
         "account.json is missing: first run `altkeeper login <apple-id>`.".to_string()
@@ -2307,6 +2342,33 @@ mod tests {
             assert_eq!(error, format!("App signing failed: {cause}"));
         }
         assert_eq!(short_error(&format!("App signing failed:\n{}", "x".repeat(2000))).chars().count(), 1200);
+    }
+
+    #[test]
+    fn apple_login_error_keeps_root_cause_and_is_not_retried() {
+        let report = "login Apple ID non riuscito: \n ● Failed to log in to Apple ID\n \
+                      ├ vendor/isideload/src/auth/apple_account.rs:209\n │\n \
+                      ● HTTP status server error (503 Service Temporarily Unavailable) for url (https://gsa.apple.com/grandslam/GsService2)\n \
+                      ╰ vendor/isideload/src/auth/grandslam.rs:337\n";
+        let formatted = short_error(report);
+        assert_eq!(
+            formatted,
+            "Apple ID sign-in failed: HTTP status server error (503 Service Temporarily Unavailable) for url (https://gsa.apple.com/grandslam/GsService2)"
+        );
+        assert!(!retryable_renew_error(&formatted));
+        assert!(!retryable_renew_error("login Apple ID non riuscito:"));
+
+        let aborted = "Apple ID sign-in failed:\n ● No 2FA code provided, aborting";
+        assert_eq!(
+            short_error(aborted),
+            "Apple ID sign-in failed: Sign-in canceled: the code did not arrive in time."
+        );
+
+        let dev_err = "sessione sviluppatore non riuscita: \n ● Failed to get xcode token\n ● Auth error -22411: This action cannot be completed at this time";
+        assert_eq!(
+            short_error(dev_err),
+            "Developer session failed: Auth error -22411: This action cannot be completed at this time"
+        );
     }
 
     #[test]
