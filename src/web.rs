@@ -2046,6 +2046,9 @@ fn friendly_error(err: &str) -> String {
 fn extract_report_detail(detail: &str, apple_login: bool) -> String {
     if apple_login {
         let lower = detail.to_ascii_lowercase();
+        if lower.contains("-20970") {
+            return "Apple rejected the sign-in request (-20970) before checking the password. Check your Apple ID email, and avoid repeated retries.".into();
+        }
         if lower.contains("-20101") || lower.contains("entered incorrectly") {
             return "Incorrect Apple ID or password.".into();
         }
@@ -2178,6 +2181,9 @@ fn english_job_line(line: &str) -> String {
 /// Dall'errore lungo del login prende la frase utile, e traduce i casi più comuni.
 fn short_apple_error(err: &str) -> String {
     let e = err.to_lowercase();
+    if e.contains("-20970") {
+        return "Apple rejected the sign-in request (-20970) before checking the password. Check your Apple ID email, and avoid repeated retries.".into();
+    }
     if e.contains("-20101") || e.contains("entered incorrectly") {
         return "Incorrect Apple ID or password.".into();
     }
@@ -2817,6 +2823,12 @@ mod tests {
         let lungo = "login Apple ID non riuscito: \n ● Failed to log in\n ● GrandSlam error\n \
                      ● Auth error -20101: Your account information was entered incorrectly.";
         assert_eq!(short_apple_error(lungo), "Incorrect Apple ID or password.");
+        let rejected_20970 = "login Apple ID non riuscito: \n ● Failed to log in to Apple ID\n \
+                              ● GrandSlam error during initial login request\n \
+                              ● Auth error -20970: Your account information was entered incorrectly.";
+        assert!(short_apple_error(rejected_20970).contains("-20970"));
+        assert!(!short_apple_error(rejected_20970).contains("Incorrect Apple ID or password"));
+        assert!(short_error(rejected_20970).contains("-20970"));
         assert!(short_apple_error("HTTP status client error (429 Too Many Requests)")
             .contains("rate-limiting"));
         assert_eq!(

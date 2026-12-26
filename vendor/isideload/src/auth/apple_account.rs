@@ -884,15 +884,15 @@ impl AppleAccount {
 
         debug!("Sending proof login request");
 
-        let mut close_headers = HeaderMap::new();
-        close_headers.insert("Connection", HeaderValue::from_static("close"));
+        let mut proof_headers = grandslam_app_headers();
+        proof_headers.insert("Connection", HeaderValue::from_static("close"));
 
         let response2 = self
             .grandslam_client
             .plist_request(
                 &gs_service_url,
                 &req2,
-                Some(close_headers),
+                Some(proof_headers),
                 self.err_429_retries,
             )
             .await
@@ -1092,7 +1092,12 @@ impl AppleAccount {
 
         Ok(self
             .grandslam_client
-            .plist_request(gs_service_url, &req1, None, self.err_429_retries)
+            .plist_request(
+                gs_service_url,
+                &req1,
+                Some(grandslam_app_headers()),
+                self.err_429_retries,
+            )
             .await
             .context("Failed to send initial login request")?)
     }
@@ -1202,9 +1207,38 @@ fn censor_email(email: &str) -> String {
     }
 }
 
+/// Since 2026-12-25 Apple GrandSlam rejects `init` requests that do not name
+/// the calling app with `-20970` ("Your account information was entered
+/// incorrectly") before checking the password.
+fn grandslam_app_headers() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "X-Apple-I-Client-Bundle-Id",
+        HeaderValue::from_static("com.apple.dt.Xcode"),
+    );
+    headers.insert(
+        "X-Apple-Client-App-Name",
+        HeaderValue::from_static("Xcode"),
+    );
+    headers
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grandslam_app_headers_name_calling_app() {
+        let headers = grandslam_app_headers();
+        assert_eq!(
+            headers.get("X-Apple-I-Client-Bundle-Id").and_then(|v| v.to_str().ok()),
+            Some("com.apple.dt.Xcode")
+        );
+        assert_eq!(
+            headers.get("X-Apple-Client-App-Name").and_then(|v| v.to_str().ok()),
+            Some("Xcode")
+        );
+    }
 
     const SERVICE_ERROR_BODY: &str =
         r#"{"serviceErrors":[{"code":"-1","title":"t","message":"m"}]}"#;
